@@ -485,6 +485,7 @@ def test_symplectic_ode_order(solver):
     for exponent in [-2, -3, -4, -5, -6, -7, -8]:
         dt0 = 2**exponent
         sol = diffrax.diffeqsolve(term, solver, t0, t1, dt0, y0, max_steps=None)
+        assert sol.ys is not None
         vT, wT = sol.ys
         error = jnp.abs(vT[-1] - true_vT) + jnp.abs(wT[-1] - true_wT)
         exponents.append(exponent)
@@ -494,10 +495,10 @@ def test_symplectic_ode_order(solver):
 
 
 def _stormer_verlet_terms(force_scale=1.0):
-    # A time-dependent, nonlinear force, so that evaluating it at the wrong time or
-    # position shows up.
+    # Time-dependent vector fields and a nonlinear force, so that evaluating either at
+    # the wrong time or position shows up.
     return (
-        diffrax.ODETerm(lambda t, w, args: w),
+        diffrax.ODETerm(lambda t, w, args: w * (1 + 0.1 * t)),
         diffrax.ODETerm(lambda t, v, args: -force_scale * jnp.sin(v) * (1 + 0.1 * t)),
     )
 
@@ -507,13 +508,13 @@ def test_stormer_verlet_matches_kick_drift_kick():
     y0 = (jnp.array(1.0), jnp.array(0.3))
     dt = 0.1
     sol = diffrax.diffeqsolve(terms, diffrax.StormerVerlet(), 0.0, 1.0, dt, y0)
-    f = lambda t, w: w
+    f = lambda t, w: w * (1 + 0.1 * t)
     g = lambda t, v: -jnp.sin(v) * (1 + 0.1 * t)
     v, w = y0
     for i in range(10):
         t0, t1 = i * dt, (i + 1) * dt
         w = w + 0.5 * dt * g(t0, v)
-        v = v + dt * f(t0, w)
+        v = v + dt * f(t0 + 0.5 * dt, w)
         w = w + 0.5 * dt * g(t1, v)
     assert tree_allclose(sol.ys, (v[None], w[None]))
 
@@ -527,13 +528,15 @@ def test_stormer_verlet_backwards():
     assert tree_allclose(jtu.tree_map(lambda x: x[-1], backward.ys), y0)
 
 
-def test_stormer_verlet_made_jump():
+@pytest.mark.parametrize("error_estimate", [False, True])
+def test_stormer_verlet_made_jump(error_estimate):
     # Solve to t=1, then resume with a different vector field and the stored
     # solver state. With made_jump=True this has to match a fresh solve.
+    solver = diffrax.StormerVerlet(error_estimate=error_estimate)
     y0 = (jnp.array(1.0), jnp.array(0.3))
     first = diffrax.diffeqsolve(
         _stormer_verlet_terms(),
-        diffrax.StormerVerlet(),
+        solver,
         0.0,
         1.0,
         0.1,
@@ -544,7 +547,7 @@ def test_stormer_verlet_made_jump():
     new_terms = _stormer_verlet_terms(force_scale=3.0)
     resumed = diffrax.diffeqsolve(
         new_terms,
-        diffrax.StormerVerlet(),
+        solver,
         1.0,
         2.0,
         0.1,
@@ -552,8 +555,162 @@ def test_stormer_verlet_made_jump():
         solver_state=first.solver_state,
         made_jump=jnp.array(True),
     )
-    fresh = diffrax.diffeqsolve(new_terms, diffrax.StormerVerlet(), 1.0, 2.0, 0.1, y1)
+    fresh = diffrax.diffeqsolve(new_terms, solver, 1.0, 2.0, 0.1, y1)
     assert tree_allclose(resumed.ys, fresh.ys)
+
+
+def _kepler_terms():
+    return (
+        diffrax.ODETerm(lambda t, w, args: w),
+        diffrax.ODETerm(lambda t, v, args: -v / jnp.sum(v**2, keepdims=True) ** 1.5),
+    )
+
+
+def _kepler_y0(e):
+    # Pericentre of an orbit of eccentricity `e`, semi-major axis 1 and period 2π.
+    return (jnp.array([1.0 - e, 0.0]), jnp.array([0.0, math.sqrt((1 + e) / (1 - e))]))
+
+
+def _exact_step(terms, t0, t1, y0):
+    term_1, term_2 = terms
+    term = diffrax.ODETerm(
+        lambda t, y, args: (term_1.vf(t, y[1], args), term_2.vf(t, y[0], args))
+    )
+    sol = diffrax.diffeqsolve(
+        term,
+        diffrax.Dopri8(),
+        t0,
+        t1,
+        (t1 - t0) / 8,
+        y0,
+        stepsize_controller=diffrax.PIDController(rtol=1e-14, atol=1e-14),
+    )
+    return jtu.tree_map(lambda x: x[-1], sol.ys)
+
+
+def test_stormer_verlet_error_estimate():
+    # On a step after a previous step, the estimate matches the true local error, to a
+    # relative difference that shrinks with the step size. The steps have different
+    # sizes, and `f` is not the identity, so that both show up in the estimate.
+    _, term_2 = _kepler_terms()
+    terms = (diffrax.ODETerm(lambda t, w, args: 2 * w), term_2)
+    solver = diffrax.StormerVerlet(error_estimate=True)
+    assert solver.error_order(terms) == 3
+    y0 = _exact_step(terms, 0.0, 0.7, _kepler_y0(0.5))
+    for h in [0.01, 0.0025]:
+        state = solver.init(terms, 0.0, h / 2, y0, None)
+        y1, _, _, state, _ = solver.step(terms, 0.0, h / 2, y0, None, state, False)
+        t1, t2 = h / 2, 3 * h / 2
+        y2, y_error, _, _, _ = solver.step(terms, t1, t2, y1, None, state, False)
+        true_error = (y2**ω - _exact_step(terms, t1, t2, y1) ** ω).ω
+        assert y_error is not None
+        for e, true_e in zip(y_error, true_error):
+            assert jnp.linalg.norm(e - true_e) < 4 * h * jnp.linalg.norm(true_e)
+
+
+def test_stormer_verlet_adaptive():
+    # One period of an eccentric orbit, forwards and backwards in time. Backwards from
+    # pericentre is the mirror image of forwards, so it takes the same steps.
+    terms = _kepler_terms()
+    y0 = _kepler_y0(0.9)
+    sols = [
+        diffrax.diffeqsolve(
+            terms,
+            diffrax.StormerVerlet(error_estimate=True),
+            0.0,
+            t1,
+            math.copysign(1e-3, t1),
+            y0,
+            stepsize_controller=diffrax.PIDController(rtol=1e-8, atol=1e-8),
+            max_steps=100_000,
+        )
+        for t1 in (2 * math.pi, -2 * math.pi)
+    ]
+    for sol in sols:
+        assert sol.stats["num_rejected_steps"] > 0
+        assert tree_allclose(
+            jtu.tree_map(lambda x: x[-1], sol.ys), y0, rtol=0, atol=1e-3
+        )
+    forward, backward = sols
+    assert backward.stats["num_steps"] == forward.stats["num_steps"]
+
+
+def test_stormer_verlet_default_has_no_error_estimate():
+    terms = _kepler_terms()
+    y0 = _kepler_y0(0.5)
+    # The estimate leaves the steps unchanged...
+    fixed = [
+        diffrax.diffeqsolve(
+            terms, diffrax.StormerVerlet(error_estimate=e), 0.0, 1.0, 0.01, y0
+        ).ys
+        for e in (False, True)
+    ]
+    assert eqx.tree_equal(*fixed)
+    # ...and without it, adaptive steps are refused.
+    with pytest.raises(RuntimeError, match="error estimates"):
+        diffrax.diffeqsolve(
+            terms,
+            diffrax.StormerVerlet(),
+            0.0,
+            1.0,
+            0.01,
+            y0,
+            stepsize_controller=diffrax.PIDController(rtol=1e-6, atol=1e-6),
+        )
+
+
+def test_stormer_verlet_error_estimate_made_jump_vmap():
+    # Under vmap, only the batch element that made a jump forgets the previous step.
+    terms = _kepler_terms()
+    solver = diffrax.StormerVerlet(error_estimate=True)
+    y0 = _kepler_y0(0.5)
+    h = 0.01
+    state = solver.init(terms, 0.0, h, y0, None)
+    y1, _, _, state, _ = solver.step(terms, 0.0, h, y0, None, state, False)
+
+    def y_error(solver_state, made_jump):
+        return solver.step(terms, h, 2 * h, y1, None, solver_state, made_jump)[1]
+
+    batched = jax.vmap(lambda j: y_error(state, j))(jnp.array([True, False]))
+    fresh = y_error(solver.init(terms, h, 2 * h, y1, None), False)
+    with_previous = y_error(state, False)
+    assert not tree_allclose(fresh, with_previous)
+    assert tree_allclose(jtu.tree_map(lambda x: x[0], batched), fresh)
+    assert tree_allclose(jtu.tree_map(lambda x: x[1], batched), with_previous)
+
+
+def test_stormer_verlet_error_estimate_gradients():
+    terms = _kepler_terms()
+    solver = diffrax.StormerVerlet(error_estimate=True)
+    y0 = _kepler_y0(0.5)
+
+    # Gradient of the estimate on a first step, which has no previous step.
+    def first_step_error(h):
+        state = solver.init(terms, 0.0, h, y0, None)
+        y_error = solver.step(terms, 0.0, h, y0, None, state, False)[1]
+        return sum(jnp.sum(e) for e in jtu.tree_leaves(y_error))
+
+    assert jnp.isfinite(jax.grad(first_step_error)(0.01))
+
+    # Gradient through an adaptive solve, against one through a high-order solve.
+    def final_v(w0):
+        sol = diffrax.diffeqsolve(
+            terms,
+            solver,
+            0.0,
+            1.0,
+            0.01,
+            (y0[0], w0),
+            stepsize_controller=diffrax.PIDController(rtol=1e-9, atol=1e-9),
+        )
+        assert sol.ys is not None
+        return jnp.sum(sol.ys[0][-1])
+
+    grad = jax.grad(final_v)(y0[1])
+    true_grad = jax.grad(
+        lambda w0: jnp.sum(_exact_step(terms, 0.0, 1.0, (y0[0], w0))[0])
+    )(y0[1])
+    assert tree_allclose(grad, true_grad, rtol=0, atol=1e-4)
 
 
 @pytest.mark.parametrize(

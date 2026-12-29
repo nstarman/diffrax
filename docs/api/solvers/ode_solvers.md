@@ -126,6 +126,8 @@ $\frac{\mathrm{d}w}{\mathrm{d}t}(t) = g(t, v(t))$
 
 In particular this includes Hamiltonian systems.
 
+[`diffrax.StormerVerlet`][] can also be used with an adaptive step size controller, by passing `StormerVerlet(error_estimate=True)`. A solve with adaptive steps is no longer symplectic (nor reversible), however.
+
 ??? info "Term and state structure"
 
     The state of the system (the initial value of which is given by `y0` to [`diffrax.diffeqsolve`][]) must be a 2-tuple (of PyTrees). The terms (given by the value of `terms` to [`diffrax.diffeqsolve`][]) must be a 2-tuple of `AbstractTerms`.
